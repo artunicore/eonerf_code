@@ -6,7 +6,7 @@ timestamp=$(date +"%Y-%m-%d_%H-%M-%S")
 aoi_id=$1
 suffix=$2
 dataset=JAX_RGB
-gpu_id=1
+gpu_id=0
 downsample_factor=2
 n_samples=128
 n_importance=0
@@ -15,7 +15,7 @@ training_iters=300000
 batch_size=1024
 
 # input paths
-datasetdir=/mnt/adisk/roger/Datasets
+datasetdir=/home/flavio/projetos/eonerf_code/datasets/Datasets
 root_dir=$datasetdir"/SatNeRF/root_dir/crops_rpcs_ba_v2/"$aoi_id
 cache_dir=$datasetdir"/SatNeRF/cache_dir_utm/crops_rpcs_ba_v2/"$aoi_id"_ds"$downsample_factor
 img_dir=$datasetdir"/DFC2019/Track3-RGB-crops/$aoi_id"
@@ -23,7 +23,7 @@ gt_dir=$datasetdir"/DFC2019/Track3-Truth"
 shadow_masks_dir=$datasetdir"/DFC2019/Shadows-pred_v2/Track3-RGB-crops/"$aoi_id
 
 # output paths
-out_dir="/mnt/adisk/roger/eonerfacc_logs_latest"
+out_dir="/home/flavio/projetos/eonerf_code/eonerf_outputs"
 logs_dir=$out_dir/logs
 ckpts_dir=$out_dir/ckpts
 errs_dir=$out_dir/errs

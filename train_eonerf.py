@@ -16,6 +16,8 @@ from torch.utils.tensorboard import SummaryWriter
 import metrics
 import datetime
 import os
+import sys
+import re
 
 from opt import get_opts
 from datasets.satellite import load_dataset_from_args, count_training_images, save_outputs_to_images
@@ -29,6 +31,120 @@ from torch.utils.data import DataLoader
 os.environ["CUDA_LAUNCH_BLOCKING"] = "0, 1"
 
 
+def parse_local_resume_args():
+    """Parse resume-only flags before opt.get_opts(), so opt.py does not need to change."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume training from the latest checkpoint in logs_dir/exp_name/ckpts.",
+    )
+    parser.add_argument(
+        "--resume_ckpt",
+        type=str,
+        default=None,
+        help="Resume training from a specific checkpoint path.",
+    )
+    resume_args, remaining_argv = parser.parse_known_args()
+    sys.argv = [sys.argv[0]] + remaining_argv
+    return resume_args
+
+
+def find_latest_checkpoint(ckpt_dir):
+    ckpt_dir = pathlib.Path(ckpt_dir)
+    if not ckpt_dir.exists():
+        return None
+
+    ckpts = list(ckpt_dir.glob("*.ckpt")) + list(ckpt_dir.glob("*.pth")) + list(ckpt_dir.glob("*.pt"))
+    if len(ckpts) == 0:
+        return None
+
+    # Prefer the most recently modified checkpoint.
+    return max(ckpts, key=lambda path: path.stat().st_mtime)
+
+
+def infer_epoch_from_filename(ckpt_path):
+    """Fallback for old checkpoints that only saved the epoch in the filename."""
+    match = re.search(r"epoch=(\d+)", str(ckpt_path))
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def estimate_step_from_epoch(epoch, train_loader):
+    """Approximate global step for old checkpoints that do not contain 'step'."""
+    if epoch is None:
+        return 0
+    return int(epoch) * len(train_loader)
+
+
+def load_training_checkpoint(
+    ckpt_path,
+    device,
+    radiance_field,
+    occupancy_grid,
+    optimizer,
+    train_loader,
+    scheduler=None,
+    grad_scaler=None,
+):
+    ckpt_path = pathlib.Path(ckpt_path)
+    print(f"[resume] Loading checkpoint: {ckpt_path}", flush=True)
+
+    checkpoint = torch.load(str(ckpt_path), map_location=device)
+
+    radiance_field.load_state_dict(checkpoint["model_state_dict"])
+
+    if "occ_grid_state_dict" in checkpoint and occupancy_grid is not None:
+        occupancy_grid.load_state_dict(checkpoint["occ_grid_state_dict"])
+        print("[resume] Loaded occupancy grid state.", flush=True)
+    else:
+        print("[resume] Warning: checkpoint has no occ_grid_state_dict.", flush=True)
+
+    if "optimizer_state_dict" in checkpoint:
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        print("[resume] Loaded optimizer state.", flush=True)
+    else:
+        print("[resume] Warning: checkpoint has no optimizer_state_dict.", flush=True)
+
+    if scheduler is not None and "scheduler_state_dict" in checkpoint:
+        scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+        print("[resume] Loaded scheduler state.", flush=True)
+    else:
+        print("[resume] Scheduler state not found; using a fresh scheduler.", flush=True)
+
+    if grad_scaler is not None and "grad_scaler_state_dict" in checkpoint:
+        grad_scaler.load_state_dict(checkpoint["grad_scaler_state_dict"])
+        print("[resume] Loaded GradScaler state.", flush=True)
+    else:
+        print("[resume] GradScaler state not found; using a fresh scaler.", flush=True)
+
+    ckpt_epoch = int(checkpoint.get("epoch", infer_epoch_from_filename(ckpt_path) or 0))
+
+    if "step" in checkpoint:
+        # New checkpoints: exact global step.
+        start_step = int(checkpoint["step"]) + 1
+        start_epoch = ckpt_epoch
+        print(f"[resume] Found exact step in checkpoint: {checkpoint['step']}", flush=True)
+    else:
+        # Old checkpoints: no global step was saved, so estimate from epoch.
+        start_step = estimate_step_from_epoch(ckpt_epoch, train_loader)
+        start_epoch = ckpt_epoch
+        print(
+            "[resume] Warning: checkpoint does not contain 'step'. "
+            f"Estimated step={start_step} from epoch={ckpt_epoch} and len(train_loader)={len(train_loader)}.",
+            flush=True,
+        )
+
+    loaded_w_depth = checkpoint.get("w_depth", None)
+    if loaded_w_depth is not None:
+        loaded_w_depth = float(loaded_w_depth)
+        print(f"[resume] Loaded w_depth={loaded_w_depth}", flush=True)
+    else:
+        print("[resume] w_depth not found; using default/recomputed value.", flush=True)
+
+    print(f"[resume] Resume ready: start_epoch={start_epoch}, start_step={start_step}", flush=True)
+    return start_epoch, start_step, loaded_w_depth
 
 
 if __name__ == "__main__":
@@ -36,6 +152,7 @@ if __name__ == "__main__":
     torch.cuda.empty_cache()
     set_random_seed(42)
 
+    resume_args = parse_local_resume_args()
     args = get_opts()
     device = f"cuda:{args.gpu_id}"
 
@@ -54,7 +171,7 @@ if __name__ == "__main__":
     grid_resolution = args.n_grid
 
     # set the radiance field we want to train.
-    max_steps = args.max_train_steps
+    requested_train_steps = int(args.max_train_steps)
     grad_scaler = torch.cuda.amp.GradScaler(1)
     n_input_images = count_training_images(args.root_dir)
     radiance_field = EONerfMLP(n_input_images,
@@ -63,39 +180,79 @@ if __name__ == "__main__":
     optimizer = torch.optim.Adam(radiance_field.parameters(), lr=float(args.lr))
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.9)
 
-
     # set the dataset
     train_dataset = load_dataset_from_args(args, split="train")
     val_dataset = load_dataset_from_args(args, split="val")
     train_loader = DataLoader(train_dataset, shuffle=True, num_workers=1, batch_size=args.batch_size, pin_memory=False)
     val_loader = DataLoader(val_dataset, shuffle=True, num_workers=1, batch_size=args.batch_size, pin_memory=False)
-    print("datasets successfully loaded")
+    print("datasets successfully loaded", flush=True)
 
     occupancy_grid = OccGridEstimator(roi_aabb=roi_aabb, resolution=grid_resolution, levels=1).to(device)
-    print("occupancy grid is ready")
+    print("occupancy grid is ready", flush=True)
     #occupancy_grid = None
 
     # training
     log_dir = os.path.join(args.logs_dir, args.exp_name)
     os.makedirs(log_dir, exist_ok=True)
     writer = SummaryWriter(log_dir=log_dir)
-    print("tensorboard log is ready")
+    print("tensorboard log is ready", flush=True)
 
     # do we have prior info available ?
     depth_prior_available = train_dataset.prior_depths is not None
     if depth_prior_available:
-        print(f"Using depth priors from {args.init_dsm_path} !")
+        print(f"Using depth priors from {args.init_dsm_path} !", flush=True)
     conf_prior_available = train_dataset.prior_confs is not None
     if conf_prior_available:
-        print(f"Using confidence priors from {args.init_conf_path} !")
+        print(f"Using confidence priors from {args.init_conf_path} !", flush=True)
     shadow_prior_available = train_dataset.prior_shadows is not None
     if shadow_prior_available:
-        print(f"Using shadow priors from {args.shadow_masks_dir} !")
-    w_depth = 100.0
+        print(f"Using shadow priors from {args.shadow_masks_dir} !", flush=True)
 
+    w_depth = 100.0
+    start_epoch = 0
     step = 0
+    is_resuming = bool(resume_args.resume or resume_args.resume_ckpt is not None)
+
+    if is_resuming:
+        ckpt_path = resume_args.resume_ckpt
+        if ckpt_path is None:
+            ckpt_path = find_latest_checkpoint(os.path.join(log_dir, "ckpts"))
+
+        if ckpt_path is None:
+            raise FileNotFoundError(
+                f"No checkpoint found in {os.path.join(log_dir, 'ckpts')}. "
+                "Run without --resume to start from scratch."
+            )
+
+        start_epoch, step, loaded_w_depth = load_training_checkpoint(
+            ckpt_path=ckpt_path,
+            device=device,
+            radiance_field=radiance_field,
+            occupancy_grid=occupancy_grid,
+            optimizer=optimizer,
+            train_loader=train_loader,
+            scheduler=scheduler,
+            grad_scaler=grad_scaler,
+        )
+        if loaded_w_depth is not None:
+            w_depth = loaded_w_depth
+
+        # IMPORTANT:
+        # In resume mode, --max_train_steps means "train this many MORE steps",
+        # not "stop at this absolute global step".
+        max_steps = step + requested_train_steps
+        print(
+            f"[resume] Requested additional steps={requested_train_steps}. "
+            f"Current step={step}. Training will stop at global step={max_steps}.",
+            flush=True,
+        )
+    else:
+        # In fresh training, --max_train_steps remains the absolute stop step.
+        max_steps = requested_train_steps
+        print(f"[train] Fresh training. Training will stop at step={max_steps}.", flush=True)
+
     tic = time.time()
-    for epoch in range(10000000):
+    for epoch in range(start_epoch, 10000000):
         for i, data in enumerate(train_loader):
 
             radiance_field.train()
@@ -133,6 +290,11 @@ if __name__ == "__main__":
                 render_step_size=render_step_size,
             )
             if n_rendering_samples == 0:
+                step += 1
+                if step >= max_steps:
+                    print("training stops", flush=True)
+                    writer.close()
+                    exit()
                 continue
 
             # compute loss
@@ -154,11 +316,11 @@ if __name__ == "__main__":
                 aux_dict["shadows_term1"] = aux_loss
                 loss, loss_dict = metrics.update_loss_with_aux_term(loss, loss_dict, aux_loss, aux_dict, epoch, start_epoch=2)
 
-
             optimizer.zero_grad()
             # do not unscale it because we are using Adam.
             grad_scaler.scale(loss).backward()
-            optimizer.step()
+            grad_scaler.step(optimizer)
+            grad_scaler.update()
 
             with torch.no_grad():
                 psnr_ = metrics.psnr(results["rgb"], pixels)
@@ -174,21 +336,31 @@ if __name__ == "__main__":
                 elapsed_time = time.time() - tic
                 print(
                     f"epoch={epoch} | elapsed_time={elapsed_time:.2f}s | step={step} | loss={loss:.5f} | "
-                    f"n_rendering_samples={n_rendering_samples:d} | num_rays={len(pixels):d} | psnr={psnr_:.2f}"
+                    f"n_rendering_samples={n_rendering_samples:d} | num_rays={len(pixels):d} | psnr={psnr_:.2f}",
+                    flush=True,
                 )
 
-            val_freq = (len(train_dataset)//args.batch_size)//1
-            save_freq = val_freq*4
+            val_freq = max((len(train_dataset)//args.batch_size)//1, 1)
+            save_freq = max(val_freq*4, 1)
+
             if step > 0 and step % save_freq == 0:
-                ckpt_path = os.path.join(log_dir, f"ckpts/epoch={epoch}.ckpt")
+                ckpt_path = os.path.join(log_dir, f"ckpts/epoch={epoch}_step={step}.ckpt")
                 os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
                 torch.save({
                     'epoch': epoch,
+                    'step': step,
+                    'max_steps': max_steps,
+                    'requested_train_steps': requested_train_steps,
+                    'w_depth': w_depth,
                     'occ_grid_state_dict': occupancy_grid.state_dict(),
                     'model_state_dict': radiance_field.state_dict(),
                     'optimizer_state_dict': optimizer.state_dict(),
-                    'loss': loss,
+                    'scheduler_state_dict': scheduler.state_dict(),
+                    'grad_scaler_state_dict': grad_scaler.state_dict(),
+                    'loss': loss.detach().cpu(),
+                    'args': vars(args),
                 }, ckpt_path)
+                print(f"[ckpt] Saved checkpoint: {ckpt_path}", flush=True)
 
             #val_freq = 20
             if step > 0 and step % val_freq == 0:
@@ -249,7 +421,7 @@ if __name__ == "__main__":
                             load_ims_to_tensorboard(writer, f"val_{i-1:d}/gt_pred_depth", tb_ims, step)
 
                         # save outputs to disk
-                        if step > 0 and step % 2*save_freq == 0:
+                        if step > 0 and step % (2*save_freq) == 0:
                             if i in [0, 1]:
                                 out_dir = os.path.join(log_dir, "val") if i > 0 else os.path.join(log_dir, "train")
                                 save_outputs_to_images(val_dataset, data, results, out_dir, suffix=epoch)
@@ -268,7 +440,6 @@ if __name__ == "__main__":
                             else:
                                 res = 0.3
                                 aoi_id = args.root_dir.split("/")[-1].replace("_new", "")
-
 
                             unique_id = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
                             val_im_dir = os.path.join(log_dir, "val")
@@ -295,8 +466,9 @@ if __name__ == "__main__":
 
                 train_dataset.training = True
 
-            if step == max_steps:
-                print("training stops")
+            if step >= max_steps:
+                print("training stops", flush=True)
+                writer.close()
                 exit()
 
             step += 1
