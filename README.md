@@ -9,6 +9,8 @@
 
 This project follows our previous work [Sat-NeRF (2022)](https://centreborelli.github.io/satnerf/) and was recently used in :fire: [S-EO (2025)](https://centreborelli.github.io/shadow-eo/) :fire: to further leverage shadow predictions for improved 3D reconstructions from satellite images.
 
+recompiled by artunicore
+
 ### [Multi-Date Earth Observation NeRF: The Detail Is in the Shadows](https://openaccess.thecvf.com/content/CVPR2023W/EarthVision/papers/Mari_Multi-Date_Earth_Observation_NeRF_The_Detail_Is_in_the_Shadows_CVPRW_2023_paper.pdf)
 *[Roger Marí](https://scholar.google.com/citations?user=TgpSmIsAAAAJ&hl=en), 
 [Gabriele Facciolo](http://dev.ipol.im/~facciolo/),

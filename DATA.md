@@ -13,6 +13,7 @@ Any scientific publication using the data shall cite the EO-NeRF paper and the r
   year={2023}
 }
 ```
+recompiled by artunicore
 
 The available data comprises 3 sets: **(1) JAX_RGB**, **(2) JAX_NEW** and **(3) IARPA**. 7 different areas of interest are covered.
 
