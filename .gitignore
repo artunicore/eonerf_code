@@ -214,3 +214,4 @@ __marimo__/
 datasets/Datasets/
 eonerf_outputs/
 logs/
+eonerf_pointcloud.ply
